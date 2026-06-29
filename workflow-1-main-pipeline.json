@@ -1,0 +1,83 @@
+{
+  "name": "Self-Healing Pipeline — Main",
+  "nodes": [
+    {
+      "id": "note-01",
+      "name": "Setup Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [20, 20],
+      "parameters": {
+        "width": 480,
+        "height": 240,
+        "content": "## Self-Healing Pipeline — Main\n\n**Before using:**\n1. Copy `scripts/parser.py` to `/opt/n8n-scripts/parser.py` on the n8n host (must be reachable by the n8n process — if n8n runs in Docker, mount the folder as a volume).\n2. Import `workflow-2-error-handler.json` and activate it.\n3. In THIS workflow's Settings (gear icon, top right) → **Error Workflow** → select \"Self-Healing Pipeline — Error Handler\".\n4. Activate this workflow.\n\n**Test (valid payload):**\n`{\"order_id\":\"ORD-100042\",\"customer_name\":\"Alice\",\"total_price\":29.99}`\n\n**Test (broken — triggers self-healer):**\n`{\"id\":\"100042\",\"name\":\"Alice\",\"price\":29.99}`\n\nPOST to: `http://localhost:5678/webhook/process-order`"
+      }
+    },
+    {
+      "id": "wh-01",
+      "name": "Receive Order Payload",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [120, 360],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "process-order",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "webhookId": "process-order-self-heal"
+    },
+    {
+      "id": "set-01",
+      "name": "Store Original Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [360, 360],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "asg-payload",
+              "name": "original_payload",
+              "value": "={{ JSON.stringify($json) }}",
+              "type": "string"
+            },
+            {
+              "id": "asg-received",
+              "name": "received_at",
+              "value": "={{ new Date().toISOString() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "code-01",
+      "name": "Run & Check Parser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [600, 360],
+      "parameters": {
+        "jsCode": "const { spawnSync } = require('child_process');\nconst originalPayload = $input.first().json.original_payload;\nconst receivedAt = $input.first().json.received_at;\n\nconst proc = spawnSync(\n  'python3',\n  ['/opt/n8n-scripts/parser.py', '--stdin'],\n  {\n    input: originalPayload,\n    encoding: 'utf8',\n    timeout: 30000,\n    maxBuffer: 1024 * 1024\n  }\n);\n\nif (proc.error) {\n  throw new Error('SELF_HEAL::' + JSON.stringify({\n    error_code: 'SPAWN_FAILED',\n    error_detail: proc.error.message,\n    original_payload: originalPayload\n  }));\n}\n\nconst stdout = (proc.stdout ?? '').trim();\nconst exitCode = proc.status ?? 2;\n\nlet parsed;\ntry {\n  parsed = JSON.parse(stdout);\n} catch (e) {\n  throw new Error('SELF_HEAL::' + JSON.stringify({\n    error_code: 'INVALID_STDOUT',\n    error_detail: 'Script output was not valid JSON. stderr: ' + (proc.stderr ?? ''),\n    original_payload: originalPayload\n  }));\n}\n\nif (exitCode !== 0 || !parsed.success) {\n  throw new Error('SELF_HEAL::' + JSON.stringify({\n    error_code: parsed.error_code ?? 'UNKNOWN',\n    error_detail: parsed.error_detail ?? proc.stderr ?? 'Unknown error',\n    error_type: parsed.error_type ?? 'PARSE_ERROR',\n    original_payload: originalPayload\n  }));\n}\n\nreturn [{ json: { success: true, ...parsed.result, received_at: receivedAt } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Receive Order Payload": {
+      "main": [[{ "node": "Store Original Payload", "type": "main", "index": 0 }]]
+    },
+    "Store Original Payload": {
+      "main": [[{ "node": "Run & Check Parser", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "instanceId": "self-heal-demo"
+  }
+}
